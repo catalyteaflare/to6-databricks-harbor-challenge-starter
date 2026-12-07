@@ -117,10 +117,10 @@ print(training_accuracy, testing_accuracy)
 
 # COMMAND ----------
 
-# Your work here.
-
-# The exam_result label records the outcome of exam: whether there was a change to how much tax the taxpayer owed. We will only take a look at returns that completed examination and have a recorded exam_result, so we excluded rows where exam_result IS NULL since that means we don't know the outcome of the exam, so the model will not learn from this. 
-# Across training (tax year 2020-2022) and testing data (tax year 2023), only about 10% of examined returns resulted in a change, so there is an imbalance in our data. A model could always guess "no change" and be right ~90.5% of the time. We therefore want to beat 90.5% accuracy or above. 
+# MAGIC %md
+# MAGIC The exam_result label records the outcome of exam: whether there was a change to how much tax the taxpayer owed. We will only take a look at returns that completed examination and have a recorded exam_result, so we excluded rows where exam_result IS NULL since that means we don't know the outcome of the exam, so the model will not learn from this. 
+# MAGIC
+# MAGIC Across training (tax year 2020-2022) and testing data (tax year 2023), only about 10% of examined returns resulted in a change, so there is an imbalance in our data. A model could always guess "no change" and be right ~90.5% of the time. We therefore want to beat 90.5% accuracy or above. 
 
 # COMMAND ----------
 
@@ -167,6 +167,25 @@ print(training_accuracy, testing_accuracy)
 # posted_adjustment_amt: Not a feature. This information is not available at time of filing, it is the numerical change resulting after exam, so using it as a feature would be "leaking" the result data ahead of time.
 # synthetic_group: Not a feature. Due to rule 3.
 # exam_result: Not a feature. This information is not available at time of filing, it is the outcome of the exam (change or no change)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Feature vs Not Feature Decisions:
+# MAGIC
+# MAGIC - return_id: Not a feature, since it is just an incremental ID for each return and does not give us information about what the taxpayer might owe
+# MAGIC - tax_year: Not a feature. In real life, perhaps we can use it as a feature to correlate certain tax conditions and even fraud schemes with the times that they're popular, but in this scenario I think we should treat all returns (across different tax years) equally
+# MAGIC - filer_zip: Not a feature. We cannot use filer's identifying information, such as where they live. 
+# MAGIC - wages_amt: A feature. How much a taxpayer earned in wages is known at time of filing and can be a strong indicator of whether they are likely to have a change in tax owed. One example is low-income taxpayers, who earn less than the standard deduction amount, and will owe no taxes so likely their case will not result in a change
+# MAGIC - wages_prior_year_amt: A feature. Prior year's data can help identify taxpayers whose earnings jumped, and may now be subject to different tax rules, and therefore are lilely to result in a change to amount owed
+# MAGIC - agi_amt: A feature. Similar to wages_amt, AGI is known at time of filing and will give a clearer picture of the taxpayer's financial situation and is likely to be correlated with exam outcomes. Combined with tax already paid, we can estimate if a specific taxpayer paid less tax than they were supposed to
+# MAGIC - deduction_amt: A feature. This is known at time of filing and will help us see how much of taxpayer's income is not taxable to estimate whether they paid the tax they owe. Very high or very low deductions are also informative, likley pointing to situations that need a closer look
+# MAGIC - total_tax_amt: A feature. This is key to determining whether the taxpayer is likely to owe more tax on top of what they paid, in proportion to their earnings
+# MAGIC - withholding_amt: A feature. This is known at time of filing and gives more information about the taxpayer's financial situation and will likely be correlated with whether a return will result in a change after examination. This is the only field that has nulls. Generally, at least the federal tax is deducted from employee's paycheck throughout the year. From the rows that have null withoholding_amt, mosty of them have non-null wages, meaning they earned money by working and likely did have withholdings. 
+# MAGIC - prior_year_amended: A feature. This is an informative piece of data, since if a taxpayer's situation recently changed/they amended their return last year, it could be that this year will require another change as well.
+# MAGIC - posted_adjustment_amt: Not a feature. This information is not available at time of filing, it is the numerical change resulting after exam, so using it as a feature would be "leaking" the result data ahead of time.
+# MAGIC - synthetic_group: Not a feature. Due to rule 3.
+# MAGIC - exam_result: Not a feature. This information is not available at time of filing, it is the outcome of the exam (change or no change)
 
 # COMMAND ----------
 
@@ -385,7 +404,135 @@ def export_candidate_runs(first_run_id, second_run_id):
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Which error costs more
+# MAGIC %md
+# MAGIC ### Which error costs more for Harbor, and how it sets the list
+# MAGIC
+# MAGIC **A missed change (false negative) costs Harbor more than a no-change examination (false positive).** A return that would have changed and is never opened leaves the tax as filed, is counted as missed in the director's yearly report, and its size is unknown until someone examines it. A no-change examination has a bounded cost (about six examiner hours and letters the taxpayer answers), and it still gives examiners experience with different situations.
+# MAGIC
+# MAGIC **Decision:** choose the candidate with fewer missed changes at capacity, and use the full capacity (4 returns per 100 scored) rather than a stricter cutoff, because every extra slot gives a chance to catch a change. On 2023, cutting the list from 40 to 30 would save 7 no-change exams but miss 3 more changes.
+# MAGIC
+# MAGIC **Tie rule:** when returns share the score at the cut, the higher score goes first, then `return_id` ascending, so the list never exceeds capacity and a replay gives the same list. The group may instead have its manager choose among the tied returns; neither rule uses who the taxpayer is.
+
+# COMMAND ----------
+
+# DBTITLE 1,2023 flags, confusion counts and holdout export
+# 2023: final flags at capacity for both candidates, confusion counts, logged into each run.
+from sklearn.metrics import confusion_matrix
+
+CAPACITY_PER_100 = 4
+TIE_RULE = "score descending, then return_id ascending"
+
+def capacity_flags(scores, return_ids, per_100=CAPACITY_PER_100):
+    """Flag the top `per_100` of every 100 scored returns. Ties at the cut follow TIE_RULE."""
+    scores = np.asarray(scores, dtype=float)
+    return_ids = np.asarray(return_ids)
+    capacity = len(scores) * per_100 // 100
+    order = np.lexsort((return_ids, -scores))       # list order: score desc, then return_id asc
+    cutoff = scores[order[capacity - 1]]             # capacity threshold: score of the capacity-th return
+    flags = np.zeros(len(scores), dtype=int)
+    flags[order[:capacity]] = 1
+    summary = {"batch_size": len(scores), "capacity": capacity, "capacity_cutoff": float(cutoff),
+               "n_above_cutoff": int((scores > cutoff).sum()), "n_equal_cutoff": int((scores == cutoff).sum()),
+               "n_flagged": int(flags.sum())}
+    assert summary["n_flagged"] <= capacity
+    return flags, order, summary
+
+CANDIDATES = {
+    "candidate_logistic_regression": (LR_RUN_ID, lr_holdout_score),
+    "candidate_decision_tree": (TREE_RUN_ID, tree_holdout_score),
+}
+
+holdout_ids = X_holdout.index.values
+holdout_rows, check_rows, holdout_flags = [], [], {}
+for run_name, (run_id, score) in CANDIDATES.items():
+    flags, _, summary = capacity_flags(score, holdout_ids)
+    holdout_flags[run_name] = flags
+    tn, fp, fn, tp = confusion_matrix(y_holdout, flags, labels=[0, 1]).ravel()
+    final = {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+             "precision": tp / (tp + fp) if tp + fp else 0.0,
+             "recall": tp / (tp + fn) if tp + fn else 0.0,
+             "accuracy": (tp + tn) / len(flags)}
+    with mlflow.start_run(run_id=run_id):              # reopen the candidate's own run
+        mlflow.log_param("list_policy", f"{CAPACITY_PER_100} per 100 scored; ties: {TIE_RULE}")
+        mlflow.log_metrics({**final, "capacity_cutoff": summary["capacity_cutoff"],
+                            "n_above_cutoff": summary["n_above_cutoff"],
+                            "n_equal_cutoff": summary["n_equal_cutoff"], "n_flagged": summary["n_flagged"]})
+    holdout_rows.append(pd.DataFrame({"run_id": run_id, "return_id": holdout_ids, "change_score": score,
+                                      "selected": flags, "actual_change": y_holdout}))
+    check_rows.append({"what": f"{run_name} on 2023 holdout", **summary, **final})
+
+holdout_predictions = pd.concat(holdout_rows, ignore_index=True)
+OUTPUTS.mkdir(exist_ok=True)
+holdout_predictions.to_csv(OUTPUTS / "holdout_predictions.csv", index=False)
+
+# Check: counts recomputed from the export agree with what was logged.
+for row in check_rows:
+    run_id = CANDIDATES[row["what"].split(" on ")[0]][0]
+    part = holdout_predictions[holdout_predictions["run_id"] == run_id]
+    assert len(part) == 1000 and part["selected"].sum() == row["n_flagged"]
+    assert ((part["selected"] == 1) & (part["actual_change"] == 1)).sum() == row["tp"]
+    assert ((part["selected"] == 1) & (part["actual_change"] == 0)).sum() == row["fp"]
+
+display(pd.DataFrame(check_rows))
+
+# COMMAND ----------
+
+# DBTITLE 1,Compare the runs and export runs.csv
+# Outcome 3: compare the two candidates from what their runs recorded, beside the baseline.
+comparison = []
+for run_id in (LR_RUN_ID, TREE_RUN_ID):
+    run = mlflow.get_run(run_id)
+    m = run.data.metrics
+    comparison.append({"run_name": run.data.tags.get("mlflow.runName"), "run_id": run_id,
+                       "model_type": run.data.params.get("model_type"),
+                       "baseline_accuracy": m["baseline_accuracy"], "accuracy": m["accuracy"],
+                       "beats_baseline": m["accuracy"] > m["baseline_accuracy"],
+                       **{k: m[k] for k in ("tp", "fp", "fn", "tn", "precision", "recall", "roc_auc", "average_precision")}})
+comparison = pd.DataFrame(comparison)
+display(comparison)
+
+# Chosen candidate: fewer missed changes (fn) at capacity, as the cost sentence above decides.
+chosen_row = comparison.sort_values(["fn", "fp"]).iloc[0]
+CHOSEN_RUN_ID = chosen_row["run_id"]
+CHOSEN_RUN_NAME = chosen_row["run_name"]
+chosen_model = {LR_RUN_ID: lr_model, TREE_RUN_ID: tree_model}[CHOSEN_RUN_ID]
+print("Chosen:", CHOSEN_RUN_NAME, CHOSEN_RUN_ID)
+
+export_candidate_runs(LR_RUN_ID, TREE_RUN_ID)
+runs_csv = pd.read_csv(OUTPUTS / "runs.csv")
+assert {"metrics.tn", "metrics.fp", "metrics.fn", "metrics.tp", "metrics.precision", "metrics.recall"} <= set(runs_csv.columns)
+display(runs_csv)
+
+# COMMAND ----------
+
+# DBTITLE 1,Score 2024 and write the group's list
+# Score the 2024 returns with the chosen candidate and give the group its list.
+score_2024 = chosen_model.predict_proba(X_2024)[:, 1]
+flags_2024, order_2024, summary_2024 = capacity_flags(score_2024, X_2024.index.values)
+
+new_returns_list = (pd.DataFrame({"return_id": X_2024.index.values, "change_score": score_2024,
+                                  "selected": flags_2024})
+                    .iloc[order_2024].reset_index(drop=True))     # score order with the tie rule
+new_returns_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False)
+assert len(new_returns_list) == 500 and new_returns_list["selected"].sum() == summary_2024["capacity"]
+
+# Friday check table: baseline, both candidates on 2023, chosen candidate on 2024.
+check_table = pd.DataFrame(
+    [{"what": "majority baseline", "learned_on": "tax_year 2020-2022", "learned_rows": len(X_train),
+      "measured_on": "tax_year 2023", "batch_size": len(X_holdout), "accuracy": BASELINE_ACCURACY}]
+    + check_rows
+    + [{"what": f"{CHOSEN_RUN_NAME} on 2024 batch", **summary_2024}])
+check_table.to_csv(OUTPUTS / "check_table.csv", index=False)
+display(check_table)
+display(new_returns_list[new_returns_list["selected"] == 1])
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC From the changed returns from 2020-2022, the median change is $290, average change is $900, but the highest change is $7,530 - this illustrates that most changes are small, but a few changes are large and we can't tell which one it is until someone examines the return.
+# MAGIC
+# MAGIC For 2023, the last 10 slots catch 3 more changes, and cost 7 more no-change exams. Going off the median change, $290 * 3 = $870. Therefore, if it costs examiners less than $124 (870/7) to examine a case, then a missed change case outweighs the chance that a case will result in no change. 
 
 # COMMAND ----------
 
@@ -463,7 +610,51 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Top 2024 return and its pushes
+# The top return on the 2024 list: new_returns_list is already in list order (score desc, then return_id asc).
+top_row = new_returns_list[new_returns_list["selected"] == 1].iloc[0]
+top_return_id = top_row["return_id"]
+print("Top 2024 return:", top_return_id, "| change score:", round(float(top_row["change_score"]), 3),
+      "| returns sharing that score:", int((new_returns_list["change_score"] == top_row["change_score"]).sum()))
+display(X_2024.loc[[top_return_id], X_train.columns])
+
+# Each feature's push on this return's score, from the chosen candidate.
+top_pushes = pushes(chosen_model, X_train, X_2024.loc[[top_return_id], X_train.columns])
+display(top_pushes)
+
+# COMMAND ----------
+
+# MAGIC %md 
+# MAGIC The features with the largest push (above 1.0) are wages_amt, agi_amt, and deduction_amt. This makes sense as in determining whether a person paid the right amount of tax due, we would need to know how much they earned and how much they are not paying taxes on due to deductions. 
+# MAGIC For this specific return, it looks like the deduction amount is significantly larger than the wages/agi amount.
+# MAGIC
+# MAGIC This is just a risk indicator for the examiner to review, not a definitive sign that the return is wrong.
+
+# COMMAND ----------
+
+# DBTITLE 1,Group A vs B selection rates on 2023
+# Rule 3: synthetic_group is used only here, never as a feature.
+# 2023 closed returns, flagged by the chosen candidate at capacity.
+assert (holdout_pd["return_id"].values == X_holdout.index.values).all()
+group_view = pd.DataFrame({"return_id": X_holdout.index.values,
+                           "synthetic_group": holdout_pd["synthetic_group"].values,
+                           "selected": holdout_flags[CHOSEN_RUN_NAME]})
+
+group_rates = (group_view.groupby("synthetic_group")
+               .agg(scored=("return_id", "count"), selected=("selected", "sum"))
+               .reset_index())
+group_rates["selection_rate_pct"] = 100 * group_rates["selected"] / group_rates["scored"]
+
+assert group_rates["scored"].sum() == len(X_holdout) and group_rates["selected"].sum() == holdout_flags[CHOSEN_RUN_NAME].sum()
+rate = dict(zip(group_rates["synthetic_group"], group_rates["selection_rate_pct"]))
+GROUP_GAP_PP = rate["A"] - rate["B"]
+
+display(group_rates)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC It looks like for the selected 40 returns, 28 came from group A and 12 came from group B. This is a proportionate selection to group A and B's overall sizes - the selection rates are about the same: 4.2% for group A and 3.6% for group B. While there is some slight variation, overall the model selected about 4 returns per every 100 from both groups, with slightly more returns (4.22 - 3.56 = 0.66 percentage points higher) selected from group A. 
 
 # COMMAND ----------
 
@@ -478,4 +669,9 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# MAGIC %md
+# MAGIC ## Task 1: Cover-sheet summary
+# MAGIC Training a model would require past examples to learn from and measure against. Rather than having a language model generate summaries, I would come up with a standardized method to make summaries short, to the point, with minimal effort/personal interpretation required from the examiner. Something like: The return was selected because ___ (for examiner to fill out in a few words, like "deduction amount is too high"). The exam resulted in ____ (change/ no change). If change: ____ (for examiner to fill out, like "deductions were incorrectly applied"). Since the prompts have a clear structure to follow, they are less likely to result in wrong interpretations, and it is easy for the examiner to check them for accuracy.
+# MAGIC
+# MAGIC ## Task 2: Routing letters
+# MAGIC Since we have previous data from 6,000 past letters labeled, we can train a lightweight text classifier to route the letters to one of three teams. Having a 3-class text classifier is easy to maintain, retrain over time to keep performance consistent. 

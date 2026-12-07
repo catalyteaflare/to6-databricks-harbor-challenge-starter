@@ -1,0 +1,5 @@
+what,learned_on,learned_rows,measured_on,batch_size,accuracy,capacity,capacity_cutoff,n_above_cutoff,n_equal_cutoff,n_flagged,tn,fp,fn,tp,precision,recall
+majority baseline,tax_year 2020-2022,2000.0,tax_year 2023,1000,0.905,,,,,,,,,,,
+candidate_logistic_regression on 2023 holdout,,,,1000,0.911,40.0,0.37535719648772664,39.0,1.0,40.0,888.0,17.0,72.0,23.0,0.575,0.24210526315789474
+candidate_decision_tree on 2023 holdout,,,,1000,0.907,40.0,0.5652173913043478,36.0,18.0,40.0,886.0,19.0,74.0,21.0,0.525,0.22105263157894736
+candidate_logistic_regression on 2024 batch,,,,500,,20.0,0.390861506842472,19.0,1.0,20.0,,,,,,
